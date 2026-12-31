@@ -81,6 +81,7 @@ return view.extend({
 						online ? api.badge('success', 'XC7A100T 协处理器在线') : api.badge('warning', '协处理器离线 (' + (hw.driver_mode || 'standby') + '/' + (hw.driver_state || 'absent') + ')'),
 						api.badge('notice', '版本 ' + (hw.magic_ver || '0x00000000')),
 						api.badge('neutral', '能力 ' + (hw.crypto_cap || '0x00000000') + ' · 512 密钥槽'),
+						((parseInt(hw.crypto_cap || '0', 16) & 0xc0) === 0xc0) ? api.badge('notice', '16槽乱序重组 · 125MHz 6路/81-DSP') : '',
 						cur.fttr_enabled ? api.badge('warning', 'FTTR 已开启（冲突互斥）') : api.badge('neutral', 'FTTR 已隔离')
 					])
 				]),

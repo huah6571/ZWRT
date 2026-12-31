@@ -57,27 +57,29 @@ static uint32_t read_be32(const uint8_t *p)
 
 static int validate_bitstream(const uint8_t *buf, size_t len)
 {
-	uint32_t sync, cmd, idcode;
+	size_t lim = len < 512U ? len : 512U, off, sync_off = (size_t)-1;
 
-	if (len != EXPECTED_BIN_LEN) {
-		fprintf(stderr, "ERROR: bitstream size %zu != expected %lu bytes\n",
-			len, (unsigned long)EXPECTED_BIN_LEN);
+	if (len < 3820000UL || len > 3840000UL || (len & 3U) != 0U) {
+		fprintf(stderr, "ERROR: invalid XC7A100T bitstream size %zu\n", len);
 		return -1;
 	}
-	sync = read_be32(buf + 0x30);
-	if (sync != EXPECTED_SYNC) {
-		fprintf(stderr, "ERROR: sync word @0x30 = 0x%08x (expected 0x%08x)\n",
-			sync, EXPECTED_SYNC);
+	for (off = 0; off + 4U <= lim; off += 4U) {
+		if (read_be32(buf + off) == EXPECTED_SYNC) {
+			sync_off = off;
+			break;
+		}
+	}
+	if (sync_off == (size_t)-1) {
+		fprintf(stderr, "ERROR: missing 0x%08x sync word in header\n", EXPECTED_SYNC);
 		return -1;
 	}
-	cmd = read_be32(buf + 0x7c);
-	idcode = read_be32(buf + 0x80);
-	if (cmd != EXPECTED_IDCODE_C || idcode != EXPECTED_IDCODE_V) {
-		fprintf(stderr, "ERROR: IDCODE packet @0x7c = 0x%08x 0x%08x (expected 0x%08x 0x%08x)\n",
-			cmd, idcode, EXPECTED_IDCODE_C, EXPECTED_IDCODE_V);
-		return -1;
+	for (off = sync_off + 4U; off + 8U <= lim; off += 4U) {
+		if (read_be32(buf + off) == EXPECTED_IDCODE_C &&
+		    read_be32(buf + off + 4U) == EXPECTED_IDCODE_V)
+			return 0;
 	}
-	return 0;
+	fprintf(stderr, "ERROR: missing XC7A100T IDCODE 0x%08x in header\n", EXPECTED_IDCODE_V);
+	return -1;
 }
 
 static inline volatile uint16_t *gpio_reg(volatile uint8_t *base, uint32_t bank, uint32_t off)

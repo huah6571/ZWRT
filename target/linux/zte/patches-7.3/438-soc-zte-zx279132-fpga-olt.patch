@@ -113,7 +113,7 @@ HX5-FM1Pro, G100), completely decoupled from ZX279201:
 +obj-$(CONFIG_ZTE_ZX279132_FPGA_OLT) += zx279132-fpga-olt.o
 --- /dev/null
 +++ b/drivers/soc/zte/zx279132-fpga-olt.c
-@@ -0,0 +1,1235 @@
+@@ -0,0 +1,1246 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279132 Downstream FTTR SRAM FPGA Loader & 15-bit FPP SPI Interface
@@ -563,14 +563,25 @@ HX5-FM1Pro, G100), completely decoupled from ZX279201:
 +
 +static int zx132_fpga_validate_crypto_fw(const struct firmware *fw)
 +{
-+	if (!fw || fw->size != ZX132_CRYPTO_EXP_SIZE)
++	size_t lim, off, sync_off = (size_t)-1;
++
++	if (!fw || fw->size < 3820000U || fw->size > 3840000U || (fw->size & 3U))
 +		return -EINVAL;
-+	if (get_unaligned_be32(&fw->data[0x30]) != ZX132_XILINX_SYNC_WORD)
++	lim = min_t(size_t, fw->size, 512U);
++	for (off = 0U; off + 4U <= lim; off += 4U) {
++		if (get_unaligned_be32(&fw->data[off]) == ZX132_XILINX_SYNC_WORD) {
++			sync_off = off;
++			break;
++		}
++	}
++	if (sync_off == (size_t)-1)
 +		return -EINVAL;
-+	if (get_unaligned_be32(&fw->data[0x7c]) != ZX132_XC7A100T_IDCODE_CMD ||
-+	    get_unaligned_be32(&fw->data[0x80]) != ZX132_XC7A100T_IDCODE_VAL)
-+		return -EINVAL;
-+	return 0;
++	for (off = sync_off + 4U; off + 8U <= lim; off += 4U) {
++		if (get_unaligned_be32(&fw->data[off]) == ZX132_XC7A100T_IDCODE_CMD &&
++		    get_unaligned_be32(&fw->data[off + 4U]) == ZX132_XC7A100T_IDCODE_VAL)
++			return 0;
++	}
++	return -EINVAL;
 +}
 +
 +static int zx132_fpga_load_crypto_locked(struct zx132_fpga_olt *priv)

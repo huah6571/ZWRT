@@ -52,7 +52,14 @@ struct zte_fpga_batch_req_u {
 
 #define ZTE_FPGA_IOC_GET_INFO_U     _IOR('Z', 0x01, struct zte_fpga_info_u)
 #define ZTE_FPGA_IOC_KEY_OP_U       _IOW('Z', 0x03, struct zte_fpga_key_req_u)
+struct zte_fpga_async_req_u {
+	uint64_t jobs_ptr;
+	uint32_t num_jobs;
+	uint32_t cookie;
+};
 #define ZTE_FPGA_IOC_SUBMIT_BATCH_U _IOWR('Z', 0x04, struct zte_fpga_batch_req_u)
+#define ZTE_FPGA_IOC_SUBMIT_ASYNC_U _IOWR('Z', 0x05, struct zte_fpga_async_req_u)
+#define ZTE_FPGA_IOC_REAP_U         _IOWR('Z', 0x06, struct zte_fpga_async_req_u)
 
 static int run_arena_bench(const char *alg_name, unsigned int plen,
 			   unsigned int batch_jobs, unsigned int iters)
@@ -163,12 +170,35 @@ static int run_arena_bench(const char *alg_name, unsigned int plen,
 		jobs[j].decrypt = 0U;
 
 	t0 = now_ns();
-	for (it = 0U; it < iters; ++it) {
-		if (ioctl(fd, ZTE_FPGA_IOC_SUBMIT_BATCH_U, &breq) < 0) {
-			perror("SUBMIT_BATCH");
-			munmap(arena, info.arena_size);
-			close(fd);
-			return 1;
+	if ((info.crypto_cap & 0x40U) && batch_jobs <= 32U &&
+	    (uint64_t)plen * batch_jobs * 2ULL <= info.arena_size && iters >= 2U) {
+		struct zte_fpga_job_desc_u jobs2[2][32];
+		struct zte_fpga_async_req_u areq[2];
+		uint32_t off2 = ((plen * batch_jobs) + 65535U) & ~65535U;
+		if (off2 + plen * batch_jobs > info.arena_size) off2 = plen * batch_jobs;
+		memcpy(jobs2[0], jobs, batch_jobs * sizeof(jobs[0]));
+		memcpy(jobs2[1], jobs, batch_jobs * sizeof(jobs[0]));
+		for (j = 0U; j < batch_jobs; ++j) {
+			jobs2[1][j].in_off += off2;
+			jobs2[1][j].out_off += off2;
+		}
+		areq[0].jobs_ptr = (uint64_t)(uintptr_t)jobs2[0]; areq[0].num_jobs = batch_jobs;
+		areq[1].jobs_ptr = (uint64_t)(uintptr_t)jobs2[1]; areq[1].num_jobs = batch_jobs;
+		if (ioctl(fd, ZTE_FPGA_IOC_SUBMIT_ASYNC_U, &areq[0]) < 0) { perror("SUBMIT_ASYNC"); return 1; }
+		for (it = 1U; it < iters; ++it) {
+			unsigned int cur = it & 1U, prev = (it - 1U) & 1U;
+			if (ioctl(fd, ZTE_FPGA_IOC_SUBMIT_ASYNC_U, &areq[cur]) < 0) { perror("SUBMIT_ASYNC"); return 1; }
+			if (ioctl(fd, ZTE_FPGA_IOC_REAP_U, &areq[prev]) < 0) { perror("REAP"); return 1; }
+		}
+		if (ioctl(fd, ZTE_FPGA_IOC_REAP_U, &areq[(iters - 1U) & 1U]) < 0) { perror("REAP"); return 1; }
+	} else {
+		for (it = 0U; it < iters; ++it) {
+			if (ioctl(fd, ZTE_FPGA_IOC_SUBMIT_BATCH_U, &breq) < 0) {
+				perror("SUBMIT_BATCH");
+				munmap(arena, info.arena_size);
+				close(fd);
+				return 1;
+			}
 		}
 	}
 	t1 = now_ns();

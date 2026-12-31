@@ -22,18 +22,32 @@ fpga_hw_present() {
 
 
 enable_smp_rps_rfs() {
-	local ncpu mask rxq
+	local ncpu mask rxq txq dev
 	ncpu="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
+	[ -w /proc/sys/net/core/rmem_max ] && echo 4194304 > /proc/sys/net/core/rmem_max 2>/dev/null || true
+	[ -w /proc/sys/net/core/wmem_max ] && echo 4194304 > /proc/sys/net/core/wmem_max 2>/dev/null || true
+	[ -w /proc/sys/net/core/netdev_max_backlog ] && echo 8192 > /proc/sys/net/core/netdev_max_backlog 2>/dev/null || true
+	[ -w /proc/sys/net/ipv4/tcp_rmem ] && echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || true
+	[ -w /proc/sys/net/ipv4/tcp_wmem ] && echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || true
+	if command -v ethtool >/dev/null 2>&1; then
+		for dev in lan1 lan2 lan3 lan4 br-lan; do
+			[ -d "/sys/class/net/$dev" ] || continue
+			ethtool -K "$dev" gro on gso on 2>/dev/null || true
+		done
+	fi
 	[ "$ncpu" -le 1 ] && return 0
 	mask="$(printf '%x' $(( (1 << ncpu) - 1 )))"
-	[ -w /proc/sys/net/core/rps_sock_flow_entries ] && echo 4096 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
+	[ -w /proc/sys/net/core/rps_sock_flow_entries ] && echo 8192 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
 	for rxq in /sys/class/net/*/queues/rx-*; do
 		[ -d "$rxq" ] || continue
-		case "$rxq" in
-			*/lo/*) continue ;;
-		esac
+		case "$rxq" in */lo/*) continue ;; esac
 		[ -w "$rxq/rps_cpus" ] && echo "$mask" > "$rxq/rps_cpus" 2>/dev/null || true
-		[ -w "$rxq/rps_flow_cnt" ] && echo 512 > "$rxq/rps_flow_cnt" 2>/dev/null || true
+		[ -w "$rxq/rps_flow_cnt" ] && echo 1024 > "$rxq/rps_flow_cnt" 2>/dev/null || true
+	done
+	for txq in /sys/class/net/*/queues/tx-*; do
+		[ -d "$txq" ] || continue
+		case "$txq" in */lo/*) continue ;; esac
+		[ -w "$txq/xps_cpus" ] && echo "$mask" > "$txq/xps_cpus" 2>/dev/null || true
 	done
 }
 
