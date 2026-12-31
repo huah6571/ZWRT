@@ -150,6 +150,11 @@ static bool defer_fw;
 module_param(defer_fw, bool, 0444);
 MODULE_PARM_DESC(defer_fw, "Defer initial firmware load until debugfs load_fw command");
 
+static bool companion_fttr_enable = true;
+module_param(companion_fttr_enable, bool, 0444);
+MODULE_PARM_DESC(companion_fttr_enable,
+		 "Register companion FTTR/mini-OLT netdevs when DT properties are present");
+
 static bool hw_flow_offload = true;
 module_param(hw_flow_offload, bool, 0644);
 MODULE_PARM_DESC(hw_flow_offload, "Enable Linux TC_SETUP_FT 5,120-cell ZCAM flow offload (default: true)");
@@ -1208,6 +1213,32 @@ int nnp_fpga_xmit_raw_dma(struct nnp_priv *priv, dma_addr_t dma, u16 len,
 	}
 	spin_unlock_bh(&priv->tx_lock);
 	return 0;
+}
+
+void nnp_fpga_drain_tx(struct nnp_priv *priv)
+{
+	void __iomem *idm;
+	u16 target_done;
+	unsigned int spin;
+
+	if (unlikely(!priv || !priv->hw_ready || !priv->nppt_base))
+		return;
+	idm = priv->nppt_base + NNP_IDM_BASE;
+	spin_lock_bh(&priv->tx_lock);
+	nnp_tx_reclaim_locked(priv);
+	if (priv->tx_pending > 0U) {
+		target_done = priv->tx_done_hw + priv->tx_pending;
+		for (spin = 0U; spin < 1000U; ++spin) {
+			u16 cur_done = readl(idm +
+				nnp_idm_tx_done_reg(NNP_IDM_CPU_TX_QUEUE)) & 0xffffU;
+
+			if ((u16)(cur_done - target_done) < 0x8000U)
+				break;
+			udelay(1);
+		}
+		nnp_tx_reclaim_locked(priv);
+	}
+	spin_unlock_bh(&priv->tx_lock);
 }
 
 void nnp_fpga_kick_rx_poll(struct nnp_kmod_priv *vpriv)
@@ -4505,7 +4536,8 @@ static int nnp_register_companion_ports(struct nnp_priv *priv)
 		}
 		WRITE_ONCE(priv->companion_lan_ndev, ndev);
 	}
-	if (of_property_read_bool(np, "zte,companion-miniolt")) {
+	if (companion_fttr_enable &&
+	    of_property_read_bool(np, "zte,companion-miniolt")) {
 		ndev = nnp_alloc_companion_ndev(priv, "mini-olt", 0x0701U, false);
 		if (IS_ERR(ndev)) {
 			nnp_unregister_companion_ports(priv);
@@ -4513,7 +4545,8 @@ static int nnp_register_companion_ports(struct nnp_priv *priv)
 		}
 		WRITE_ONCE(priv->companion_miniolt_ndev, ndev);
 	}
-	if (of_property_read_bool(np, "zte,companion-fttr")) {
+	if (companion_fttr_enable &&
+	    of_property_read_bool(np, "zte,companion-fttr")) {
 		ndev = nnp_alloc_companion_ndev(priv, "fttr0", 0x0702U, true);
 		if (IS_ERR(ndev)) {
 			nnp_unregister_companion_ports(priv);

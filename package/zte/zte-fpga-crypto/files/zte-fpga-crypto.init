@@ -62,6 +62,24 @@ quiesce_fttr_if_needed() {
 	if [ -x /etc/init.d/zte-fttrd ]; then
 		/etc/init.d/zte-fttrd stop >/dev/null 2>&1 || true
 	fi
+	if [ ! -e /sys/class/net/fttr0 ]; then
+		local idx=0 changed=0 ports
+		while uci -q get "network.@device[$idx]" >/dev/null 2>&1; do
+			ports="$(uci -q get "network.@device[$idx].ports" 2>/dev/null || true)"
+			case " $ports " in
+			*" fttr0 "*|*" mini-olt "*)
+				uci -q del_list "network.@device[$idx].ports=fttr0" || true
+				uci -q del_list "network.@device[$idx].ports=mini-olt" || true
+				changed=1
+				;;
+			esac
+			idx=$((idx + 1))
+		done
+		if [ "$changed" = "1" ]; then
+			uci -q commit network || true
+			/etc/init.d/network reload >/dev/null 2>&1 || true
+		fi
+	fi
 }
 
 apply_fpga_runtime() {

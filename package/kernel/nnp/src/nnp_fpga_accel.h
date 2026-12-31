@@ -98,6 +98,7 @@ void nnp_fpga_accel_exit(struct nnp_kmod_priv *vpriv);
 bool nnp_fpga_fast_rx(struct nnp_kmod_priv *vpriv, const void *data, u16 len);
 int nnp_fpga_xmit_raw_dma(struct nnp_priv *priv, dma_addr_t dma, u16 len, bool sync_tx_done);
 void nnp_fpga_kick_rx_poll(struct nnp_kmod_priv *vpriv);
+void nnp_fpga_drain_tx(struct nnp_priv *priv);
 #endif
 
 #endif /* __NNP_FPGA_ACCEL_H__ */

@@ -45,9 +45,9 @@
 #define FPGA_MIN_FRAME_LEN	60U
 #define FPGA_MAX_FRAME_LEN	1966U
 #define FPGA_TX_BUF_BYTES	2048U
-#define FPGA_TX_WIN_MAX		32U
-#define FPGA_CTRL_TX_SLOT	32U
-#define FPGA_TX_POOL_COUNT	34U /* 0..31 sliding window, 32 ctrl, 33 spare */
+#define FPGA_TX_WIN_MAX		40U
+#define FPGA_CTRL_TX_SLOT	40U
+#define FPGA_TX_POOL_COUNT	42U /* 0..39 sliding window, 40 ctrl, 41 spare */
 #define FPGA_FRAG_STRIDE	1792U /* 28 x 64B: exact AES-GCM & ChaCha20 multiple */
 
 static const u8 fpga_dst_mac[ETH_ALEN] = { 0x02, 0xa7, 0xe5, 0x00, 0x00, 0x01 };
@@ -114,7 +114,7 @@ struct nnp_fpga_accel_state {
 	u8   win_tx_next;
 	u8   win_rx_done;
 	u8   win_hw_cap;
-	u32  win_pending_mask;
+	u64  win_pending_mask;
 	struct zte_fpga_job_desc *active_jobs;
 	struct nnp_fpga_win_slot win[FPGA_TX_WIN_MAX];
 	struct zte_fpga_job_desc jobs[ZTE_FPGA_MAX_BATCH_JOBS];
@@ -180,7 +180,7 @@ bool nnp_fpga_fast_rx(struct nnp_kmod_priv *vpriv, const void *data, u16 len)
 		return false;
 
 	spin_lock(&accel->rx_lock);
-	if (accel->win_armed && accel->win_pending_mask != 0U &&
+	if (accel->win_armed && accel->win_pending_mask != 0ULL &&
 	    accel->active_jobs != NULL) {
 		u16 bid = get_unaligned_be16(rx + 16);
 		u8 w;
@@ -189,7 +189,7 @@ bool nnp_fpga_fast_rx(struct nnp_kmod_priv *vpriv, const void *data, u16 len)
 			struct nnp_fpga_win_slot *ws;
 			u8 *arena;
 
-			if (!(accel->win_pending_mask & BIT(w)))
+			if (!(accel->win_pending_mask & BIT_ULL(w)))
 				continue;
 			ws = &accel->win[w];
 			if (ws->batch_id != bid)
@@ -250,9 +250,9 @@ bool nnp_fpga_fast_rx(struct nnp_kmod_priv *vpriv, const void *data, u16 len)
 				}
 			}
 
-			accel->win_pending_mask &= ~BIT(w);
+			accel->win_pending_mask &= ~BIT_ULL(w);
 			accel->win_rx_done++;
-			if (accel->win_pending_mask == 0U) {
+			if (accel->win_pending_mask == 0ULL) {
 				accel->win_armed = false;
 				wake_up(&accel->hw_wq);
 			} else if (READ_ONCE(accel->win_tx_next) < accel->win_count) {
@@ -337,6 +337,7 @@ static int nnp_fpga_ctrl_op_locked(struct nnp_fpga_accel_state *accel,
 	spin_lock_bh(&accel->rx_lock);
 	accel->ctrl_armed = false;
 	spin_unlock_bh(&accel->rx_lock);
+	nnp_fpga_drain_tx(priv);
 	atomic64_inc(&accel->timeouts);
 	accel->probed = false;
 	return -ETIMEDOUT;
@@ -465,6 +466,7 @@ static int nnp_fpga_wait_win_locked(struct nnp_fpga_accel_state *accel,
 		ktime_t kt = ns_to_ktime(step < 160U ? 8000ULL : 250000ULL);
 
 		prepare_to_wait(&accel->hw_wq, &wq_entry, TASK_UNINTERRUPTIBLE);
+		(void)nnp_fpga_pump_sliding_tx_locked(accel);
 		if (READ_ONCE(accel->win_armed))
 			(void)schedule_hrtimeout_range(&kt, 0ULL,
 						       HRTIMER_MODE_REL);
@@ -480,9 +482,10 @@ static int nnp_fpga_wait_win_locked(struct nnp_fpga_accel_state *accel,
 
 	spin_lock_bh(&accel->rx_lock);
 	accel->win_armed = false;
-	accel->win_pending_mask = 0U;
+	accel->win_pending_mask = 0ULL;
 	accel->active_jobs = NULL;
 	spin_unlock_bh(&accel->rx_lock);
+	nnp_fpga_drain_tx(&accel->vpriv->base);
 	atomic64_inc(&accel->timeouts);
 	accel->probed = false;
 	return -ETIMEDOUT;
@@ -490,25 +493,15 @@ static int nnp_fpga_wait_win_locked(struct nnp_fpga_accel_state *accel,
 
 static int nnp_fpga_launch_window_locked(struct nnp_fpga_accel_state *accel,
 					 struct zte_fpga_job_desc *jbase,
-					 u8 win_cnt, bool legacy_ordered,
-					 bool *cont_pinned)
+					 u8 win_cnt, bool legacy_ordered)
 {
 	struct nnp_priv *priv = &accel->vpriv->base;
-	bool leaves_cont_open;
 	u8 w;
 
 	if (win_cnt == 0U)
 		return 0;
-	if (unlikely(!priv->hw_ready || !priv->comp_own_xmac)) {
-		if (cont_pinned && *cont_pinned) {
-			preempt_enable();
-			*cont_pinned = false;
-		}
+	if (unlikely(!priv->hw_ready || !priv->comp_own_xmac))
 		return -ENETDOWN;
-	}
-
-	leaves_cont_open = legacy_ordered && accel->win[win_cnt - 1U].is_frag &&
-			   !accel->win[win_cnt - 1U].is_last_frag;
 
 	for (w = 0U; w < win_cnt; ++w) {
 		u8 *buf = accel->tx_buf[w];
@@ -538,18 +531,14 @@ static int nnp_fpga_launch_window_locked(struct nnp_fpga_accel_state *accel,
 		accel->win_rx_done = 0U;
 		accel->win_tx_next = init_tx;
 		accel->win_hw_cap = hw_cap;
-		accel->win_pending_mask = (win_cnt == 32U) ? ~0U : ((1U << win_cnt) - 1U);
+		accel->win_pending_mask = (win_cnt >= 64U) ? ~0ULL : ((1ULL << win_cnt) - 1ULL);
 		accel->win_armed = true;
 		spin_unlock_bh(&accel->rx_lock);
 	}
 
-	if (legacy_ordered && cont_pinned && !*cont_pinned &&
-	    (accel->win[0].is_frag || leaves_cont_open)) {
-		preempt_disable();
-		*cont_pinned = true;
-	}
+	u8 launch_cnt = READ_ONCE(accel->win_tx_next);
 
-	for (w = 0U; w < accel->win_tx_next; ++w) {
+	for (w = 0U; w < launch_cnt; ++w) {
 		bool sync_frag = legacy_ordered && accel->win[w].is_frag &&
 				 (!accel->win[w].is_last_frag || (w + 1U) < win_cnt);
 		unsigned int tries;
@@ -566,21 +555,13 @@ static int nnp_fpga_launch_window_locked(struct nnp_fpga_accel_state *accel,
 		if (unlikely(err)) {
 			spin_lock_bh(&accel->rx_lock);
 			accel->win_armed = false;
-			accel->win_pending_mask = 0U;
+			accel->win_pending_mask = 0ULL;
 			accel->active_jobs = NULL;
 			spin_unlock_bh(&accel->rx_lock);
-			if (cont_pinned && *cont_pinned) {
-				preempt_enable();
-				*cont_pinned = false;
-			}
+			nnp_fpga_drain_tx(priv);
 			return err;
 		}
 		atomic64_inc(&accel->tx_frames);
-	}
-
-	if (!leaves_cont_open && cont_pinned && *cont_pinned) {
-		preempt_enable();
-		*cont_pinned = false;
 	}
 	return 0;
 }
@@ -588,18 +569,13 @@ static int nnp_fpga_launch_window_locked(struct nnp_fpga_accel_state *accel,
 static int nnp_fpga_flush_window_locked(struct nnp_fpga_accel_state *accel,
 					struct zte_fpga_job_desc *jbase,
 					u8 win_cnt, bool legacy_ordered,
-					bool *cont_pinned, u32 poll_us)
+					u32 poll_us)
 {
 	int err = nnp_fpga_launch_window_locked(accel, jbase, win_cnt,
-						legacy_ordered, cont_pinned);
+						legacy_ordered);
 	if (err)
 		return err;
-	err = nnp_fpga_wait_win_locked(accel, poll_us);
-	if (cont_pinned && *cont_pinned && err) {
-		preempt_enable();
-		*cont_pinned = false;
-	}
-	return err;
+	return nnp_fpga_wait_win_locked(accel, poll_us);
 }
 
 static u16 nnp_fpga_alloc_bid_locked(struct nnp_fpga_accel_state *accel)
@@ -671,9 +647,10 @@ static int nnp_fpga_submit_batch_core_locked(struct nnp_fpga_accel_state *accel,
 					     u32 num_jobs)
 {
 	u8 *arena = (u8 *)accel->arena;
-	u8 win_max = (u8)min_t(u32, accel->ring_window, FPGA_TX_WIN_MAX);
+	u8 hw_ring = (u8)min_t(u32, accel->ring_window ? accel->ring_window : 4U, 16U);
+	u8 win_max = (accel->crypto_cap & ZTE_FPGA_CAP_MB_RING16_OOO) ? FPGA_TX_WIN_MAX : hw_ring;
 	u8 w = 0U;
-	bool pack_open = false, cont_pinned = false;
+	bool pack_open = false;
 	u16 pack_off = 0U;
 	u32 win_bytes = 0U, i;
 	u64 batch_bytes = 0ULL;
@@ -701,7 +678,7 @@ static int nnp_fpga_submit_batch_core_locked(struct nnp_fpga_accel_state *accel,
 				w++;
 				if (w >= win_max) {
 					err = nnp_fpga_flush_window_locked(
-						accel, jbase, w, false, NULL,
+						accel, jbase, w, false,
 						win_bytes <= 2048U ? 20U : 4U);
 					if (err)
 						return err;
@@ -746,7 +723,7 @@ static int nnp_fpga_submit_batch_core_locked(struct nnp_fpga_accel_state *accel,
 
 			if (w > 0U) {
 				err = nnp_fpga_flush_window_locked(
-					accel, jbase, w, false, NULL,
+					accel, jbase, w, false,
 					win_bytes <= 2048U ? 20U : 4U);
 				if (err)
 					return err;
@@ -763,7 +740,7 @@ static int nnp_fpga_submit_batch_core_locked(struct nnp_fpga_accel_state *accel,
 				if (use_ooo) {
 					w = nnp_fpga_build_ooo_cont_win(accel, j, i, first_cap, 0U, 0U);
 					err = nnp_fpga_flush_window_locked(
-						accel, jbase, w, false, NULL, 4U);
+						accel, jbase, w, false, 4U);
 					w = 0U;
 					if (err)
 						return err;
@@ -802,7 +779,7 @@ static int nnp_fpga_submit_batch_core_locked(struct nnp_fpga_accel_state *accel,
 						w++;
 						if (w >= win_max) {
 							err = nnp_fpga_flush_window_locked(
-								accel, jbase, w, true, &cont_pinned, 4U);
+								accel, jbase, w, true, 4U);
 							if (err)
 								return err;
 							w = 0U;
@@ -810,7 +787,7 @@ static int nnp_fpga_submit_batch_core_locked(struct nnp_fpga_accel_state *accel,
 					}
 					if (w > 0U) {
 						err = nnp_fpga_flush_window_locked(
-							accel, jbase, w, true, &cont_pinned, 4U);
+							accel, jbase, w, true, 4U);
 						if (err)
 							return err;
 						w = 0U;
@@ -835,7 +812,7 @@ static int nnp_fpga_submit_batch_core_locked(struct nnp_fpga_accel_state *accel,
 	}
 	if (w > 0U) {
 		err = nnp_fpga_flush_window_locked(
-			accel, jbase, w, false, NULL,
+			accel, jbase, w, false,
 			win_bytes <= 2048U ? 20U : 4U);
 		if (err)
 			return err;
@@ -961,7 +938,7 @@ static int nnp_fpga_try_launch_async_locked(struct nnp_fpga_accel_state *accel,
 		accel->win[w].req_len = pack_off;
 		w++;
 	}
-	err = nnp_fpga_launch_window_locked(accel, s->jobs, w, false, NULL);
+	err = nnp_fpga_launch_window_locked(accel, s->jobs, w, false);
 	if (err) {
 		*launch_err = err;
 		return -1;
@@ -1239,10 +1216,9 @@ static long zte_fpga_ioctl_reap(struct nnp_fpga_accel_state *accel,
 			nnp_fpga_drain_async_locked(accel);
 		mutex_unlock(&accel->hw_lock);
 
-		if (wait_event_interruptible(accel->reap_wq,
-					     smp_load_acquire(&s->done) ||
-					     !READ_ONCE(s->busy)))
-			return -ERESTARTSYS;
+		wait_event(accel->reap_wq,
+			   smp_load_acquire(&s->done) ||
+			   !READ_ONCE(s->busy));
 	}
 
 	spin_lock(&accel->slot_lock);
