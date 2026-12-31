@@ -128,8 +128,6 @@ define Device/zte_g7615
 	zte-nnp-wed-diag \
 	wpad-openssl \
 	zte-wlan-caldata \
-	zte-fttrd \
-	luci-app-zte-fttr \
 	zte-fpga-crypto \
 	luci-app-zte-fpga \
 	luci-app-prism \
@@ -154,8 +152,6 @@ define Device/zte_g7615-nowifi
   DEVICE_DTS := zx279132-zte-g7615-nowifi
   DEVICE_PACKAGES += \
 	kmod-zte-zx279132-fpga \
-	zte-fttrd \
-	luci-app-zte-fttr \
 	zte-fpga-crypto \
 	luci-app-zte-fpga \
 	luci-app-prism \
