@@ -130,6 +130,11 @@ define Device/zte_g7615
 	zte-wlan-caldata \
 	zte-fttrd \
 	luci-app-zte-fttr \
+	zte-fpga-crypto \
+	luci-app-zte-fpga \
+	luci-app-prism \
+	prism-core-mihomo \
+	prism-core-singbox \
 	$(ZTE_WIFI_MESH_PACKAGES)
   # Keep zte,g7615-cmcc and zte,hx5-fm1pro OUT of SUPPORTED_DEVICES: third-party
   # stock-partition builds (CI_UBIPART=kernel2 under OEM U-Boot 2016.01) use
@@ -150,7 +155,12 @@ define Device/zte_g7615-nowifi
   DEVICE_PACKAGES += \
 	kmod-zte-zx279132-fpga \
 	zte-fttrd \
-	luci-app-zte-fttr
+	luci-app-zte-fttr \
+	zte-fpga-crypto \
+	luci-app-zte-fpga \
+	luci-app-prism \
+	prism-core-mihomo \
+	prism-core-singbox
   SUPPORTED_DEVICES += zte,g7615 zte,g7615-cu zte,g7615-ct
 endef
 TARGET_DEVICES += zte_g7615-nowifi
